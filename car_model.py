@@ -3,6 +3,15 @@
 import mujoco
 
 
+OBSTACLE_AABBS = (
+    (-0.8, 0.6, 0.25, 0.25),
+    (0.7, -0.6, 0.30, 0.20),
+    (1.2, 0.8, 0.20, 0.35),
+    (-1.4, -0.8, 0.25, 0.30),
+    (0.0, 1.5, 0.45, 0.12),
+)
+
+
 CAR_XML = """
 <mujoco model="simple_car">
     <compiler angle="degree" coordinate="local"/>
@@ -13,6 +22,18 @@ CAR_XML = """
               rgba="0.8 0.8 0.8 1" friction="1.2 0.005 0.0001"/>
         <light directional="true" diffuse=".8 .8 .8" specular=".2 .2 .2"
                pos="0 0 5" dir="0 0 -1"/>
+
+        <!-- Static obstacles: they collide with the car and cannot be pushed. -->
+        <geom name="obstacle_1" type="box" pos="-0.8 0.6 0.2" size="0.25 0.25 0.2"
+              rgba="0.8 0.25 0.1 1" friction="1.2 0.005 0.0001"/>
+        <geom name="obstacle_2" type="box" pos="0.7 -0.6 0.2" size="0.3 0.2 0.2"
+              rgba="0.8 0.25 0.1 1" friction="1.2 0.005 0.0001"/>
+        <geom name="obstacle_3" type="box" pos="1.2 0.8 0.2" size="0.2 0.35 0.2"
+              rgba="0.8 0.25 0.1 1" friction="1.2 0.005 0.0001"/>
+        <geom name="obstacle_4" type="box" pos="-1.4 -0.8 0.2" size="0.25 0.3 0.2"
+              rgba="0.8 0.25 0.1 1" friction="1.2 0.005 0.0001"/>
+        <geom name="obstacle_5" type="box" pos="0 1.5 0.2" size="0.45 0.12 0.2"
+              rgba="0.8 0.25 0.1 1" friction="1.2 0.005 0.0001"/>
 
         <!-- The goal is visual only and is moved through data.mocap_pos. -->
         <body name="goal" mocap="true" pos="1 0 0.01">

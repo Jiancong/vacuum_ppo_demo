@@ -9,7 +9,7 @@ import mujoco
 import numpy as np
 from gymnasium import spaces
 
-from car_model import make_model
+from car_model import OBSTACLE_AABBS, make_model
 
 
 class CarGoalEnv(gym.Env[np.ndarray, np.ndarray]):
@@ -33,6 +33,14 @@ class CarGoalEnv(gym.Env[np.ndarray, np.ndarray]):
         self.goal_mocap_id = self.model.body_mocapid[
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "goal")
         ]
+        self.car_geom_ids = {
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, name)
+            for name in ("chassis", "left_wheel_geom", "right_wheel_geom")
+        }
+        self.obstacle_geom_ids = {
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, f"obstacle_{index}")
+            for index in range(1, len(OBSTACLE_AABBS) + 1)
+        }
         self.goal = np.zeros(2, dtype=np.float64)
         self.previous_distance = 0.0
         self.elapsed_steps = 0
@@ -51,10 +59,10 @@ class CarGoalEnv(gym.Env[np.ndarray, np.ndarray]):
         del options
         mujoco.mj_resetData(self.model, self.data)
 
-        start_xy = self.np_random.uniform(-2.0, 2.0, size=2)
+        start_xy = self._sample_clear_point()
         yaw = self.np_random.uniform(-math.pi, math.pi)
         while True:
-            self.goal = self.np_random.uniform(-2.0, 2.0, size=2)
+            self.goal = self._sample_clear_point()
             if np.linalg.norm(self.goal - start_xy) >= 1.0:
                 break
 
@@ -82,15 +90,16 @@ class CarGoalEnv(gym.Env[np.ndarray, np.ndarray]):
 
         distance = self._goal_distance()
         success = distance < self.goal_radius
+        collision = self._has_obstacle_collision()
         outside_arena = np.max(np.abs(self.data.qpos[0:2])) > 3.0
         invalid_state = not np.all(np.isfinite(self.data.qpos))
-        terminated = success or outside_arena or invalid_state
+        terminated = success or collision or outside_arena or invalid_state
         truncated = self.elapsed_steps >= self.max_episode_steps
 
         reward = 5.0 * (self.previous_distance - distance) - 0.01 * float(action @ action)
         if success:
             reward += 10.0
-        elif outside_arena or invalid_state:
+        elif collision or outside_arena or invalid_state:
             reward -= 5.0
 
         self.previous_distance = distance
@@ -99,8 +108,34 @@ class CarGoalEnv(gym.Env[np.ndarray, np.ndarray]):
             reward,
             terminated,
             truncated,
-            {"distance_to_goal": distance, "is_success": success},
+            {
+                "distance_to_goal": distance,
+                "is_success": success,
+                "collision": collision,
+            },
         )
+
+    def _sample_clear_point(self) -> np.ndarray:
+        """Sample a point that does not overlap an obstacle or the car footprint."""
+        while True:
+            point = self.np_random.uniform(-2.0, 2.0, size=2)
+            if all(
+                abs(point[0] - x) > half_x + 0.35
+                or abs(point[1] - y) > half_y + 0.35
+                for x, y, half_x, half_y in OBSTACLE_AABBS
+            ):
+                return point
+
+    def _has_obstacle_collision(self) -> bool:
+        for contact_index in range(self.data.ncon):
+            contact = self.data.contact[contact_index]
+            contact_geoms = {contact.geom1, contact.geom2}
+            if (
+                contact_geoms & self.car_geom_ids
+                and contact_geoms & self.obstacle_geom_ids
+            ):
+                return True
+        return False
 
     def _observation(self) -> np.ndarray:
         yaw = self._yaw()

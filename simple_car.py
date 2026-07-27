@@ -28,13 +28,22 @@ camera.distance = 1.5
 camera.azimuth = 90
 camera.elevation = -25
 
+
+def zoom_callback(_, _x_offset: float, y_offset: float) -> None:
+    """Zoom around the car without letting the camera get impractically close/far."""
+    camera.distance = float(np.clip(camera.distance * (0.85**y_offset), 0.5, 12.0))
+
+
+glfw.set_scroll_callback(window, zoom_callback)
+
 option = mujoco.MjvOption()
 scene = mujoco.MjvScene(model, maxgeom=1_000)
 context = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_150)
 
 FORWARD_SPEED = -5.0
 MAX_STEERING = 3.0
-print("按住左键前进；鼠标向左或向右移动即可转向；关闭窗口结束仿真。")
+TURN_SPEED = 5.0
+print("左键前进并转向；右键原地掉头；滚轮缩放；关闭窗口结束仿真。")
 
 try:
     while not glfw.window_should_close(window):
@@ -45,16 +54,26 @@ try:
         mouse_x, _ = glfw.get_cursor_pos(window)
         mouse_position = np.clip(mouse_x / max(width, 1), 0.0, 1.0)
         steering = (mouse_position - 0.5) * 2.0 * MAX_STEERING
-        moving = glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+        driving = glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+        turning_in_place = (
+            glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS
+        )
 
-        if moving:
+        if driving:
             # 鼠标居中时两轮同向前进；偏向一侧时由两轮速度差实现转向。
             data.ctrl[0] = FORWARD_SPEED + steering
             data.ctrl[1] = FORWARD_SPEED - steering
+        elif turning_in_place:
+            # 鼠标在左/右半屏时让两轮反向转动，实现原地掉头。
+            turn_direction = np.sign(mouse_position - 0.5)
+            data.ctrl[0] = TURN_SPEED * turn_direction
+            data.ctrl[1] = -TURN_SPEED * turn_direction
         else:
             data.ctrl[:] = 0.0
 
         mujoco.mj_step(model, data)
+        # 让视角始终跟随车体；滚轮仅改变相机距离。
+        camera.lookat[0:2] = data.qpos[0:2]
 
         viewport = mujoco.MjrRect(0, 0, width, height)
         mujoco.mjv_updateScene(
@@ -66,7 +85,7 @@ try:
             mujoco.mjtGridPos.mjGRID_TOPLEFT,
             viewport,
             "鼠标控制",
-            "按住左键前进；左右移动鼠标转向",
+            "左键前进；右键原地掉头；滚轮缩放",
             context,
         )
         glfw.swap_buffers(window)
