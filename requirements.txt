@@ -3,3 +3,8 @@ glfw>=2.6
 gymnasium>=1.0
 numpy>=1.26
 stable-baselines3>=2.0
+tensorboard>=2.0,<2.20
+protobuf<6
+setuptools<81
+tqdm>=4.0
+rich>=13.0

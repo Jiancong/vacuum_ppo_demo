@@ -1,40 +1,53 @@
-# 强化学习目标导航小车
+# 虚拟扫地机器人强化学习环境
 
-这个项目分为三个层次：
+MuJoCo 房间内的圆形扫地机器人要避开墙体与家具、清除随机灰尘、管理电量，并在完成任务后返回充电桩。环境采用统一的离散动作，因此可直接比较 PPO、DQN 与 A2C。
 
-1. `simple_car.py`：鼠标遥控的 MuJoCo 演示。按住左键前进，鼠标左右移动转向。
-2. `car_goal_env.py` + `train.py`：在随机目标点上训练 SAC 强化学习策略。
-3. `ros2_ws/src/car_rl_bridge`：在树莓派上把策略接到标准 ROS 2 `/odom` 与 `/cmd_vel` 接口。
+## 动作和任务
 
-## 本机训练
+| 动作 | 效果 |
+| --- | --- |
+| `0` 前进 | 双轮驱动，受到墙体和家具的真实物理碰撞限制 |
+| `1` 左转 / `2` 右转 | 原地转向 |
+| `3` 吸尘 | 清除清扫半径内的灰尘 |
+| `4` 休眠 | 停止移动；仅在充电桩上补充电量 |
+| `5` 返回充电 | 高层回桩动作，自动朝充电桩行驶并保留碰撞物理 |
+
+观测包含 8 个方向的障碍距离、最近灰尘与充电桩的车体相对位置、电量、剩余灰尘比例、停靠状态、速度与航向。默认每回合 4 个灰尘，第一颗生成在充电桩附近，便于策略先学会清扫；碰撞只扣分不立即结束回合。清扫灰尘是主奖励，停在充电桩却还有灰尘会受罚；清扫完成并回桩获得任务完成奖励。
+
+## 训练
 
 ```powershell
 python -m pip install -r requirements.txt
-python train.py --timesteps 200000
-python evaluate.py
+python train.py --algorithm ppo --timesteps 200000 --seed 42
+python train.py --algorithm dqn --timesteps 200000 --seed 42
+python train.py --algorithm a2c --timesteps 200000 --seed 42
 ```
 
-训练输出在 `artifacts/sac_car/`，其中 `policy.zip` 和 `vecnormalize.pkl` 必须一起部署。
+每次训练分别保存到 `artifacts/{algorithm}_vacuum/`，其中包含策略、观测归一化统计和算法元数据。使用同一随机种子、相同训练步数，并对每个算法运行多个种子，才是公平的比较方式。
 
-环境的动作是归一化左右轮速度，观测是目标在车体坐标系内的位置、车体线速度与偏航角速度。奖励来自接近目标的距离增益；到达目标、离开区域或超时将结束回合。
+## 训练可视化
 
-当前模型采用固定摩擦、质量和电机响应。为提高 sim-to-real 成功率，下一步应在 `CarGoalEnv.reset()` 随机化这些物理参数，并为观测加入编码器/IMU 噪声和通信延迟。
+训练默认不直接渲染 MuJoCo 窗口，因为逐帧渲染会显著降低采样速度。训练曲线会保存到 `runs/`，可在另一个终端启动 TensorBoard：
 
-## 树莓派 ROS 2 部署
-
-树莓派需要运行 Ubuntu 与对应版本的 ROS 2，并已安装 `numpy`、`gymnasium`、`stable-baselines3` 及其 PyTorch 依赖。复制训练生成的 `artifacts/sac_car/` 到树莓派，并修改 `config/policy_params.yaml` 中的绝对路径。
-
-```bash
-cd ~/car_rl/ros2_ws
-colcon build --packages-select car_rl_bridge
-source install/setup.bash
-ros2 launch car_rl_bridge policy_node.launch.py
+```powershell
+python -m pip install -r requirements.txt
+python train.py --algorithm ppo --timesteps 200000 --progress-bar
+python -m tensorboard.main --logdir runs
 ```
 
-节点订阅 `/odom`（`nav_msgs/Odometry`）并发布 `/cmd_vel`（`geometry_msgs/Twist`）。底盘控制器必须自行负责：
+浏览器打开 TensorBoard 显示的地址（通常是 `http://localhost:6006`），即可比较 `rollout/ep_rew_mean`、回合长度和不同算法的训练曲线。
 
-- 将 `/cmd_vel` 转换为 H 桥/PWM 或发送给 ESP32/STM32；
-- 从编码器和 IMU 融合并发布 `/odom`；
-- 在命令超时、通信异常或急停时使电机断能。
+可视化已训练策略：
 
-未确定电机驱动器和编码器前，本项目不提供 GPIO/串口驱动。首次接车务必抬空轮子测试方向，再以低速、封闭区域和物理急停进行测试；`left_wheel_sign` 与 `right_wheel_sign` 用于校正电机方向。
+```powershell
+python evaluate.py --model artifacts/ppo_vacuum/policy.zip
+```
+
+## 主要文件
+
+- `vacuum_model.py`：房间、家具、充电桩、灰尘与扫地机器人 MuJoCo 模型。
+- `vacuum_cleaning_env.py`：离散 Gymnasium 环境、电量与清扫奖励逻辑。
+- `train.py`：PPO、DQN、A2C 统一训练入口。
+- `evaluate.py`：MuJoCo viewer 策略评估。
+
+旧的 `car_goal_env.py`、`simple_car.py` 与 `ros2_ws/` 保留为目标导航与 ROS 2 部署参考；它们不适用于新的高层扫地动作。
