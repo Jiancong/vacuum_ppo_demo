@@ -1,0 +1,13 @@
+car_rl_policy:
+  ros__parameters:
+    # Copy artifacts/sac_car from the training computer to these paths.
+    model_path: /home/pi/car_rl/artifacts/sac_car/policy.zip
+    normalization_path: /home/pi/car_rl/artifacts/sac_car/vecnormalize.pkl
+    goal_x: 1.0
+    goal_y: 0.0
+    max_linear_speed: 0.25
+    max_angular_speed: 1.5
+    odometry_timeout: 0.25
+    # Change either sign after a low-speed wheel-direction test.
+    left_wheel_sign: -1.0
+    right_wheel_sign: -1.0

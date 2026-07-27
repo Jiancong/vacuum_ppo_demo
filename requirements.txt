@@ -1,0 +1,5 @@
+mujoco>=3.0
+glfw>=2.6
+gymnasium>=1.0
+numpy>=1.26
+stable-baselines3>=2.0
