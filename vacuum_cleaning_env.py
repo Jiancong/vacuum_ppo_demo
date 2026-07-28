@@ -28,6 +28,11 @@ class VacuumAction(IntEnum):
     RETURN_TO_CHARGE = 5
 
 
+RAY_LABELS = ("前", "前左", "左", "后左", "后", "后右", "右", "前右")
+# Distance below which a direction counts as blocked for debug avoidance hints.
+OBSTACLE_CLEARANCE_M = 0.35
+
+
 class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
     """Clean all dust in a room, then return to the charging dock."""
 
@@ -46,6 +51,9 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         self.data = mujoco.MjData(self.model)
         self.render_mode = render_mode
         self.dirt_count = min(dirt_count, MAX_DIRT)
+        # Curriculum: each episode spawns 1..dirt_count dust piles, so the
+        # "all clean -> return to dock" phase is reached often during training.
+        self.episode_dirt_count = self.dirt_count
         self.max_episode_steps = max_episode_steps
         self.action_repeat = action_repeat
         self.clean_radius = clean_radius
@@ -54,11 +62,22 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         # Short-range dirt sensor: dust is only perceivable within this radius,
         # so the robot still has to explore the room to find it.
         self.dirt_sensor_range = 1.6
+        self.robot_radius = 0.22
+        self.stuck_displacement_threshold = 0.012
+        # Free-space turn covers ~70°; stuck escape covers ~90°+ after reverse.
+        self.turn_repeat = max(action_repeat * 5, 40)
+        self.escape_turn_repeat = max(action_repeat * 8, 64)
+        self.escape_reverse_repeat = max(action_repeat * 2, 16)
         self.battery = 1.0
         self.elapsed_steps = 0
         self.previous_dirt_distance = 0.0
         self.steps_since_clean = 0
         self.last_collision = False
+        self.steps_without_move = 0
+        self.last_escape_assist = False
+        self.all_clean_bonus_given = False
+        self._previous_xy = np.zeros(2, dtype=np.float64)
+        self.previous_dock_distance = 0.0
         self.active_dirt = np.zeros(MAX_DIRT, dtype=bool)
         self.dirt_positions = np.zeros((MAX_DIRT, 2), dtype=np.float64)
         self.visited_cells: set[tuple[int, int]] = set()
@@ -92,11 +111,14 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         # 8 lidar rays (8), dock offset (2), battery, coverage fraction, dock flag,
         # low-battery flag, body forward velocity, yaw rate, sin(yaw), cos(yaw) (6),
         # dirt sensor: visible flag + body-frame offset (3), bump sensor (1),
-        # 5x5 egocentric visited map (25) = 47 dims.
-        # Dust is only sensed within dirt_sensor_range — beyond that the vacuum
-        # must explore to find it.
+        # stuck flag (1), remaining-dirt fraction (1),
+        # 5x5 egocentric visited map (25) = 49 dims.
+        # The remaining-dirt fraction is what a real vacuum knows from its bin
+        # sensor/job state; without it the policy cannot know when to go dock.
+        # Dust positions are only sensed within dirt_sensor_range — beyond that
+        # the vacuum must explore to find them.
         self.observation_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(47,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(49,), dtype=np.float32
         )
 
     def reset(
@@ -109,14 +131,15 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         self.data.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
         self.data.mocap_pos[self.dock_mocap_id] = (*DOCK_POSITION, 0.01)
 
+        self.episode_dirt_count = int(self.np_random.integers(1, self.dirt_count + 1))
         self.active_dirt[:] = False
-        for index in range(self.dirt_count):
+        for index in range(self.episode_dirt_count):
             position = self._sample_clear_point()
             self.dirt_positions[index] = position
             self.active_dirt[index] = True
             self.data.mocap_pos[self.dirt_mocap_ids[index]] = (*position, 0.004)
             self.model.geom_rgba[self.dirt_geom_ids[index], 3] = 1.0
-        for index in range(self.dirt_count, MAX_DIRT):
+        for index in range(self.episode_dirt_count, MAX_DIRT):
             self.data.mocap_pos[self.dirt_mocap_ids[index]] = (10.0, 10.0, -1.0)
             self.model.geom_rgba[self.dirt_geom_ids[index], 3] = 0.0
 
@@ -134,25 +157,50 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         self.previous_dirt_distance = self._nearest_dirt_distance()
         self.steps_since_clean = 0
         self.last_collision = False
+        self.steps_without_move = 0
+        self.last_escape_assist = False
+        self.all_clean_bonus_given = False
+        self._previous_xy = np.asarray(DOCK_POSITION, dtype=np.float64)
+        self.previous_dock_distance = float(
+            np.linalg.norm(self.data.qpos[0:2] - np.asarray(DOCK_POSITION))
+        )
         self.visited_cells = {self._current_cell()}
-        return self._observation(), self._info(collision=False, cleaned=0)
+        return self._observation(), self._info(
+            collision=False,
+            cleaned=0,
+            stuck=False,
+            displacement=0.0,
+            action=VacuumAction.SLEEP,
+            escape_assist=False,
+        )
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
         action = VacuumAction(int(action))
-        self._apply_action(action)
-        for _ in range(self.action_repeat):
-            mujoco.mj_step(self.model, self.data)
+        yaw_before = self._yaw()
+        executed = self._execute_motion(action)
         self.elapsed_steps += 1
 
         collision = self._has_collision()
         self.last_collision = collision
+        displacement = float(np.linalg.norm(self.data.qpos[0:2] - self._previous_xy))
+        if displacement < self.stuck_displacement_threshold:
+            self.steps_without_move += 1
+        else:
+            self.steps_without_move = 0
+        self._previous_xy = self.data.qpos[0:2].copy()
+        stuck = self.steps_without_move >= 3 and (
+            collision
+            or executed in (VacuumAction.FORWARD, VacuumAction.RETURN_TO_CHARGE)
+        )
+        yaw_delta_deg = math.degrees(self._wrap_angle(self._yaw() - yaw_before))
         on_dock = self._is_on_dock()
+        action = executed  # report the action that actually ran (may be escape override)
 
         # Passive cleaning: driving over dust cleans it automatically, like a real
         # vacuum. The dedicated VACUUM action has a larger radius and is optional.
         passive_radius = 0.30 if action != VacuumAction.VACUUM else self.clean_radius
         cleaned = self._clean_dirt(passive_radius)
-        remaining_dirt = bool(self.active_dirt[: self.dirt_count].any())
+        remaining_dirt = bool(self.active_dirt[: self.episode_dirt_count].any())
 
         # Coverage reward: visiting new floor cells drives exploration, exactly
         # like a real vacuum doing full-room coverage without knowing where dirt is.
@@ -215,7 +263,16 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
             reward -= 0.03
 
         self.battery = float(np.clip(self.battery, 0.0, 1.0))
-        all_clean = not self.active_dirt[: self.dirt_count].any()
+        all_clean = not self.active_dirt[: self.episode_dirt_count].any()
+
+        # Potential-based homing shaping: once the job is done (or battery is
+        # low), moving towards the dock is rewarded densely. Telescoping sums
+        # make this un-farmable, and it bridges the gap to the sparse +25.
+        dock_distance = float(np.linalg.norm(self.data.qpos[0:2] - np.asarray(DOCK_POSITION)))
+        if all_clean or self.battery < 0.30:
+            reward += 1.5 * (self.previous_dock_distance - dock_distance)
+        self.previous_dock_distance = dock_distance
+
         success = all_clean and on_dock
         invalid_state = not np.all(np.isfinite(self.data.qpos))
         battery_empty = self.battery <= 0.0 and not on_dock
@@ -224,39 +281,140 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
 
         if collision:
             reward -= 0.5
-            self.data.qvel[:] = 0.0
+            # Kill only linear velocity so the body cannot slide into the
+            # obstacle. Keep angular velocity so turns still work while pressed.
+            self.data.qvel[0:3] = 0.0
+        if stuck:
+            reward -= 0.15
         if battery_empty or invalid_state:
             reward -= 5.0
         if success:
             reward += 25.0
-        elif all_clean and not on_dock:
+        elif all_clean and not self.all_clean_bonus_given:
+            # One-time bonus when the last dirt is cleaned; the remaining +25
+            # comes only from returning to the dock afterwards.
             reward += 5.0
+            self.all_clean_bonus_given = True
 
         return (
             self._observation(),
             reward,
             terminated,
             truncated,
-            self._info(collision=collision, cleaned=cleaned),
+            self._info(
+                collision=collision,
+                cleaned=cleaned,
+                stuck=stuck,
+                displacement=displacement,
+                action=action,
+                escape_assist=self.last_escape_assist,
+                yaw_delta_deg=yaw_delta_deg,
+            ),
         )
 
-    def _apply_action(self, action: VacuumAction) -> None:
-        # Positive wheel velocity drives the body towards +x (its heading).
-        self.data.ctrl[:] = 0.0
+    def _simulate(self, steps: int) -> None:
+        for _ in range(steps):
+            mujoco.mj_step(self.model, self.data)
+
+    def _set_drive(self, left: float, right: float) -> None:
+        self.data.ctrl[:] = (left, right)
+
+    def _front_blocked(self, threshold: float = OBSTACLE_CLEARANCE_M) -> bool:
+        rays = self.body_ray_distances()
+        return min(rays["前"], rays["前左"], rays["前右"]) < threshold
+
+    def _execute_motion(self, action: VacuumAction) -> VacuumAction:
+        """Apply the discrete action with larger turns and stuck escape assist.
+
+        Returns the action that was actually executed (may override FORWARD when
+        wedged against furniture so the robot can rotate free instead of inching).
+        """
+        self.last_escape_assist = False
+        # Only treat as "wedged" when we are actually against something nearby.
+        # Pure in-place turning (e.g. RETURN_TO_CHARGE aligning) has tiny
+        # displacement and must NOT trigger escape, or the robot never drives.
+        wedged = self.last_collision or (
+            self.steps_without_move >= 2 and self._front_blocked()
+        )
+
+        # Wedged while trying to drive forward: reverse, then large turn toward
+        # the clearer side. Do not override RETURN_TO_CHARGE — that action has
+        # its own docking controller.
+        if wedged and action == VacuumAction.FORWARD:
+            hint = self.avoidance_hint()
+            escape_action = VacuumAction(int(hint["suggested_action"]))
+            if escape_action not in (VacuumAction.TURN_LEFT, VacuumAction.TURN_RIGHT):
+                escape_action = VacuumAction.TURN_RIGHT
+            self.last_escape_assist = True
+            self._set_drive(-8.0, -8.0)
+            self._simulate(self.escape_reverse_repeat)
+            self.data.qvel[0:6] = 0.0
+            if escape_action == VacuumAction.TURN_LEFT:
+                self._set_drive(-8.0, 8.0)
+            else:
+                self._set_drive(8.0, -8.0)
+            self._simulate(self.escape_turn_repeat)
+            self._set_drive(0.0, 0.0)
+            return escape_action
+
         if action == VacuumAction.FORWARD:
-            self.data.ctrl[:] = (8.0, 8.0)
+            self._set_drive(8.0, 8.0)
+            self._simulate(self.action_repeat)
         elif action == VacuumAction.TURN_LEFT:
-            self.data.ctrl[:] = (-6.0, 6.0)
+            if wedged:
+                self._set_drive(-8.0, -8.0)
+                self._simulate(self.escape_reverse_repeat)
+                self.data.qvel[0:6] = 0.0
+                self._set_drive(-8.0, 8.0)
+                self._simulate(self.escape_turn_repeat)
+            else:
+                self._set_drive(-8.0, 8.0)
+                self._simulate(self.turn_repeat)
         elif action == VacuumAction.TURN_RIGHT:
-            self.data.ctrl[:] = (6.0, -6.0)
+            if wedged:
+                self._set_drive(-8.0, -8.0)
+                self._simulate(self.escape_reverse_repeat)
+                self.data.qvel[0:6] = 0.0
+                self._set_drive(8.0, -8.0)
+                self._simulate(self.escape_turn_repeat)
+            else:
+                self._set_drive(8.0, -8.0)
+                self._simulate(self.turn_repeat)
         elif action == VacuumAction.RETURN_TO_CHARGE and not self._is_on_dock():
             dock_offset = np.asarray(DOCK_POSITION) - self.data.qpos[0:2]
             target_yaw = math.atan2(dock_offset[1], dock_offset[0])
             heading_error = self._wrap_angle(target_yaw - self._yaw())
-            if abs(heading_error) > 0.25:
-                self.data.ctrl[:] = (-6.0, 6.0) if heading_error > 0 else (6.0, -6.0)
+            if abs(heading_error) > 0.35:
+                if heading_error > 0:
+                    self._set_drive(-8.0, 8.0)
+                else:
+                    self._set_drive(8.0, -8.0)
+                # Align with a solid turn, but never the escape reverse loop.
+                self._simulate(self.turn_repeat)
             else:
-                self.data.ctrl[:] = (8.0, 8.0)
+                # If the dock path is blocked, reverse+turn toward open side
+                # once, then continue; otherwise drive forward.
+                if wedged:
+                    self.last_escape_assist = True
+                    self._set_drive(-8.0, -8.0)
+                    self._simulate(self.escape_reverse_repeat)
+                    self.data.qvel[0:6] = 0.0
+                    hint = self.avoidance_hint()
+                    if int(hint["suggested_action"]) == int(VacuumAction.TURN_LEFT):
+                        self._set_drive(-8.0, 8.0)
+                    else:
+                        self._set_drive(8.0, -8.0)
+                    self._simulate(self.escape_turn_repeat)
+                else:
+                    self._set_drive(8.0, 8.0)
+                    self._simulate(self.action_repeat)
+        else:
+            # VACUUM / SLEEP / RETURN on dock: stop the wheels.
+            self._set_drive(0.0, 0.0)
+            self._simulate(self.action_repeat)
+
+        self._set_drive(0.0, 0.0)
+        return action
 
     def _clean_dirt(self, radius: float | None = None) -> int:
         clean_radius = radius if radius is not None else self.clean_radius
@@ -273,8 +431,13 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
 
     def _observation(self) -> np.ndarray:
         yaw = self._yaw()
+        body_ray_angles = np.linspace(-math.pi / 2, 3 * math.pi / 2, 8, endpoint=False)
         rays = np.array(
-            [self._ray_distance(yaw + angle) / ROOM_HALF_SIZE for angle in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
+            [
+                max(0.0, self._ray_distance(yaw + angle) - self.robot_radius)
+                / ROOM_HALF_SIZE
+                for angle in body_ray_angles
+            ]
         )
         dock_offset = np.asarray(DOCK_POSITION) - self.data.qpos[0:2]
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
@@ -290,13 +453,14 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         body_velocity = to_body(self.data.qvel[0:2])
         coverage_fraction = len(self.visited_cells) / (self.coverage_grid_size ** 2)
         low_battery = 1.0 if self.battery < 0.25 else 0.0
+        stuck = 1.0 if self.steps_without_move >= 3 else 0.0
         visited_patch = self._visited_egocentric_patch(yaw)
 
         # Short-range dirt sensor: body-frame direction to the nearest dust,
         # but only when it is within sensor range. Otherwise zeros.
         dirt_offset = self._nearest_dirt_offset()
         dirt_distance = float(np.linalg.norm(dirt_offset))
-        dirt_visible = bool(self.active_dirt[: self.dirt_count].any()) and (
+        dirt_visible = bool(self.active_dirt[: self.episode_dirt_count].any()) and (
             dirt_distance <= self.dirt_sensor_range
         )
         if dirt_visible:
@@ -320,6 +484,8 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                     float(dirt_visible),
                     *dirt_body,
                     float(self.last_collision),
+                    stuck,
+                    float(self.active_dirt[: self.episode_dirt_count].mean()),
                     *visited_patch,
                 ],
                 dtype=np.float32,
@@ -369,13 +535,11 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         half = 2  # 5x5 patch, center is the robot
         for row in range(5):
             for col in range(5):
-                # Body-frame offset: row 0 is behind (-y in body), row 4 is front (+y).
-                # col 0 is left (-x in body), col 4 is right (+x in body).
-                body_x = (col - half) * cell_world
-                body_y = (row - half) * cell_world
-                # Rotate body-frame offset to world frame.
-                world_x = self.data.qpos[0] + cos_yaw * body_x + sin_yaw * body_y
-                world_y = self.data.qpos[1] - sin_yaw * body_x + cos_yaw * body_y
+                # Body frame: +x forward, +y left. Row 0 is behind, row 4 is ahead.
+                body_x = (row - half) * cell_world
+                body_y = (half - col) * cell_world
+                world_x = self.data.qpos[0] + cos_yaw * body_x - sin_yaw * body_y
+                world_y = self.data.qpos[1] + sin_yaw * body_x + cos_yaw * body_y
                 cx = int((world_x + ROOM_HALF_SIZE) / cell_world)
                 cy = int((world_y + ROOM_HALF_SIZE) / cell_world)
                 if 0 <= cx < self.coverage_grid_size and 0 <= cy < self.coverage_grid_size:
@@ -385,16 +549,16 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         return patch
 
     def _nearest_dirt_offset(self) -> np.ndarray:
-        active_mask = self.active_dirt[: self.dirt_count]
-        active_positions = self.dirt_positions[: self.dirt_count][active_mask]
+        active_mask = self.active_dirt[: self.episode_dirt_count]
+        active_positions = self.dirt_positions[: self.episode_dirt_count][active_mask]
         if len(active_positions) == 0:
             return np.zeros(2, dtype=np.float64)
         offsets = active_positions - self.data.qpos[0:2]
         return offsets[np.argmin(np.linalg.norm(offsets, axis=1))]
 
     def _nearest_dirt_distance(self) -> float:
-        active_mask = self.active_dirt[: self.dirt_count]
-        active_positions = self.dirt_positions[: self.dirt_count][active_mask]
+        active_mask = self.active_dirt[: self.episode_dirt_count]
+        active_positions = self.dirt_positions[: self.episode_dirt_count][active_mask]
         if len(active_positions) == 0:
             return 0.0
         return float(np.min(np.linalg.norm(active_positions - self.data.qpos[0:2], axis=1)))
@@ -445,12 +609,86 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                 return point
 
     def _has_collision(self) -> bool:
+        return bool(self.collision_contacts())
+
+    def body_ray_distances(self) -> dict[str, float]:
+        """Obstacle distances in meters, body frame (前=forward, 左=left, …)."""
+        yaw = self._yaw()
+        body_ray_angles = np.linspace(-math.pi / 2, 3 * math.pi / 2, 8, endpoint=False)
+        return {
+            label: max(0.0, self._ray_distance(yaw + angle) - self.robot_radius)
+            for label, angle in zip(RAY_LABELS, body_ray_angles)
+        }
+
+    def collision_contacts(self) -> list[str]:
+        """Active wheel/chassis contacts with walls or furniture."""
+        contacts: list[str] = []
         for contact_index in range(self.data.ncon):
             contact = self.data.contact[contact_index]
             geoms = {contact.geom1, contact.geom2}
             if geoms & self.car_geom_ids and geoms & self.obstacle_geom_ids:
-                return True
-        return False
+                name1 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom1)
+                name2 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom2)
+                contacts.append(f"{name1}<->{name2}")
+        return contacts
+
+    def avoidance_hint(self) -> dict[str, object]:
+        """Rule-based escape suggestion for debug logging (not used by the policy)."""
+        rays = self.body_ray_distances()
+        front = rays["前"]
+        left_clear = rays["左"] + rays["前左"]
+        right_clear = rays["右"] + rays["前右"]
+        blocked = [name for name, dist in rays.items() if dist < OBSTACLE_CLEARANCE_M]
+        left_tight = min(rays["左"], rays["前左"])
+        right_tight = min(rays["右"], rays["前右"])
+
+        # Side hugging an obstacle: front ray may still look clear around a corner.
+        if left_tight < OBSTACLE_CLEARANCE_M and right_clear > left_clear + 0.05:
+            action = VacuumAction.TURN_RIGHT
+            reason = (
+                f"左侧紧贴障碍物(最近 {left_tight:.2f}m)，应右转绕开 "
+                f"(右通道 {right_clear:.2f}m > 左 {left_clear:.2f}m)"
+            )
+        elif right_tight < OBSTACLE_CLEARANCE_M and left_clear > right_clear + 0.05:
+            action = VacuumAction.TURN_LEFT
+            reason = (
+                f"右侧紧贴障碍物(最近 {right_tight:.2f}m)，应左转绕开 "
+                f"(左通道 {left_clear:.2f}m > 右 {right_clear:.2f}m)"
+            )
+        elif front < OBSTACLE_CLEARANCE_M:
+            if left_clear > right_clear + 0.08:
+                action = VacuumAction.TURN_LEFT
+                reason = (
+                    f"前方仅 {front:.2f}m，左侧更空 "
+                    f"(左侧合计 {left_clear:.2f}m > 右侧 {right_clear:.2f}m)"
+                )
+            elif right_clear > left_clear + 0.08:
+                action = VacuumAction.TURN_RIGHT
+                reason = (
+                    f"前方仅 {front:.2f}m，右侧更空 "
+                    f"(右侧合计 {right_clear:.2f}m > 左侧 {left_clear:.2f}m)"
+                )
+            else:
+                action = VacuumAction.TURN_LEFT if left_clear >= right_clear else VacuumAction.TURN_RIGHT
+                reason = (
+                    f"前方仅 {front:.2f}m，左右差不多 "
+                    f"(左 {left_clear:.2f}m / 右 {right_clear:.2f}m)，建议先转离障碍物"
+                )
+        elif front < OBSTACLE_CLEARANCE_M * 1.5:
+            action = VacuumAction.FORWARD
+            reason = f"前方 {front:.2f}m 偏近，可小心前进或提前转向"
+        else:
+            action = VacuumAction.FORWARD
+            reason = f"前方 {front:.2f}m 可通行"
+
+        return {
+            "suggested_action": action,
+            "reason": reason,
+            "rays_m": rays,
+            "blocked_directions": blocked,
+            "left_clearance_m": left_clear,
+            "right_clearance_m": right_clear,
+        }
 
     def _is_on_dock(self) -> bool:
         return np.linalg.norm(self.data.qpos[0:2] - np.asarray(DOCK_POSITION)) <= 0.32
@@ -467,15 +705,33 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
     def _wrap_angle(angle: float) -> float:
         return (angle + math.pi) % (2 * math.pi) - math.pi
 
-    def _info(self, *, collision: bool, cleaned: int) -> dict:
+    def _info(
+        self,
+        *,
+        collision: bool,
+        cleaned: int,
+        stuck: bool,
+        displacement: float,
+        action: VacuumAction,
+        escape_assist: bool = False,
+        yaw_delta_deg: float = 0.0,
+    ) -> dict:
         return {
             "battery": self.battery,
             "coverage": len(self.visited_cells) / (self.coverage_grid_size ** 2),
-            "dirt_cleaned": float(1.0 - self.active_dirt[: self.dirt_count].mean()),
-            "remaining_dirt": int(self.active_dirt[: self.dirt_count].sum()),
+            "dirt_cleaned": float(1.0 - self.active_dirt[: self.episode_dirt_count].mean()),
+            "remaining_dirt": int(self.active_dirt[: self.episode_dirt_count].sum()),
             "on_dock": self._is_on_dock(),
             "collision": collision,
+            "stuck": stuck,
             "cleaned": cleaned,
+            "displacement": displacement,
+            "position": self.data.qpos[0:2].copy(),
+            "yaw_deg": math.degrees(self._yaw()),
+            "yaw_delta_deg": yaw_delta_deg,
+            "action": int(action),
+            "escape_assist": escape_assist,
+            "contacts": self.collision_contacts() if collision else [],
         }
 
     def render(self) -> np.ndarray:
