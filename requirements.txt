@@ -8,3 +8,4 @@ protobuf<6
 setuptools<81
 tqdm>=4.0
 rich>=13.0
+matplotlib>=3.7
