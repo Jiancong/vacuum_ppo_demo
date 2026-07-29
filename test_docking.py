@@ -31,10 +31,10 @@ from vacuum_model import DOCK_POSITION
 # furniture and door openings, facing roughly toward the dock (SE corner).
 # (name, x, y, yaw_degrees)  — yaw is the heading at spawn.
 START_POINTS: tuple[tuple[str, float, float, float], ...] = (
-    ("主卧 BR1", 1.5, 6.0, -135.0),   # bedroom 1, face SW toward dock
-    ("次卧 BR2", 8.5, 6.0, -135.0),   # bedroom 2, face SW
-    ("书房 Study", 1.5, 1.5, -45.0),  # study, face SE
-    ("客厅中央 Living", 6.5, 2.5, -45.0),  # living room center, face SE
+    ("主卧 BR1", 1.5, 5.5, -135.0),   # bedroom 1, south of bed, face SW toward dock
+    ("次卧 BR2", 8.0, 5.5, -135.0),   # bedroom 2, south of bed, face SW
+    ("书房 Study", 1.8, 1.5, 0.0),    # study, clear of desk/bookshelf, face east door
+    ("客厅中央 Living", 7.8, 1.5, -30.0),  # living room, clear of furniture, face dock
     ("走廊 Corridor", 3.5, 4.0, -45.0),   # corridor, face SE
 )
 

@@ -44,6 +44,7 @@ def _add_geom(
     pos: np.ndarray,
     mat: np.ndarray,
     rgba: np.ndarray | list[float],
+    label: str = "",
 ) -> int:
     mujoco.mjv_initGeom(
         scene.geoms[index],
@@ -53,8 +54,69 @@ def _add_geom(
         mat=np.asarray(mat, dtype=np.float64).reshape(9),
         rgba=np.asarray(rgba, dtype=np.float32),
     )
-    scene.geoms[index].label = ""
+    scene.geoms[index].label = label
     return index + 1
+
+
+def _heading_mat(dx: float, dy: float) -> np.ndarray:
+    """3x3 rotation whose local +Z points horizontally toward (dx, dy)."""
+    heading = np.array([dx, dy, 0.0], dtype=np.float64)
+    heading /= max(float(np.linalg.norm(heading)), 1e-8)
+    up = np.array([0.0, 0.0, 1.0])
+    right = np.cross(up, heading)
+    right /= max(float(np.linalg.norm(right)), 1e-8)
+    up2 = np.cross(heading, right)
+    return np.column_stack([right, up2, heading])
+
+
+def _draw_cardinal_directions(
+    scene: mujoco.MjvScene,
+    idx: int,
+    *,
+    cx: float,
+    cy: float,
+    half_x: float,
+    half_y: float,
+    z: float,
+    scale: float = 1.0,
+) -> int:
+    """Mark N/S/E/W around an axis-aligned rectangle.
+
+    Floor-plan convention (see vacuum_model): +x = east, +y = north.
+    """
+    pad = 0.35 * scale
+    arrow_len = 0.28 * scale
+    arrow_rad = 0.04 * scale
+    # (label, x, y, hx, hy, rgba) — arrow points outward along the cardinal.
+    markers = (
+        ("N", cx, cy + half_y + pad, 0.0, 1.0, [0.95, 0.22, 0.18, 0.95]),
+        ("S", cx, cy - half_y - pad, 0.0, -1.0, [0.25, 0.65, 0.95, 0.95]),
+        ("E", cx + half_x + pad, cy, 1.0, 0.0, [0.95, 0.78, 0.15, 0.95]),
+        ("W", cx - half_x - pad, cy, -1.0, 0.0, [0.30, 0.88, 0.40, 0.95]),
+    )
+    identity = np.eye(3)
+    for name, x, y, hx, hy, rgba in markers:
+        idx = _add_geom(
+            scene,
+            idx,
+            geom_type=mujoco.mjtGeom.mjGEOM_SPHERE,
+            size=[0.08 * scale, 0, 0],
+            pos=np.array([x, y, z]),
+            mat=identity,
+            rgba=rgba,
+            label=name,
+        )
+        idx = _add_geom(
+            scene,
+            idx,
+            geom_type=mujoco.mjtGeom.mjGEOM_ARROW,
+            size=[arrow_rad, arrow_rad, arrow_len],
+            pos=np.array([x, y, z]),
+            mat=_heading_mat(hx, hy),
+            rgba=rgba,
+            label=name,
+        )
+    return idx
 
 
 def _draw_lidar_beams(scene: mujoco.MjvScene, idx: int, env: VacuumCleaningEnv) -> int:
@@ -108,16 +170,24 @@ def _draw_lidar_beams(scene: mujoco.MjvScene, idx: int, env: VacuumCleaningEnv) 
 
 
 def _draw_dirt_sensor_ring(scene: mujoco.MjvScene, idx: int, env: VacuumCleaningEnv) -> int:
-    """Draw a translucent circle showing the short-range dirt sensor range."""
+    """Draw the dirt-sensor footprint, clipped by walls/furniture like lidar.
+
+    Instead of a perfect circle that leaks through walls, each sample along the
+    ring is shortened to ``min(sensor_range, ray_hit)`` so the yellow outline
+    hugs the occluders the same way the cyan lidar beams do.
+    """
     x = float(env.data.qpos[0])
     y = float(env.data.qpos[1])
     z = float(env.data.qpos[2]) + 0.03
-    radius = env.dirt_sensor_range
-    n_seg = 48
-    rgba = [0.95, 0.85, 0.20, 0.30]
+    max_radius = env.dirt_sensor_range
+    n_seg = 64
+    rgba = [0.95, 0.85, 0.20, 0.35]
     prev = None
     for i in range(n_seg + 1):
         ang = (i / n_seg) * 2.0 * math.pi
+        # Same occlusion model as lidar: stop at the first wall/furniture hit.
+        hit = env._ray_distance(ang) - env.robot_radius
+        radius = min(max_radius, max(0.05, hit))
         pt = np.array([x + radius * math.cos(ang), y + radius * math.sin(ang), z])
         if prev is not None:
             mujoco.mjv_connector(
@@ -244,6 +314,18 @@ def draw_robot_markers(
 
     if show_map:
         idx = _draw_corner_perception_map(scene, idx, env)
+
+    # Cardinal directions on the apartment floor plan (+x east, +y north).
+    idx = _draw_cardinal_directions(
+        scene,
+        idx,
+        cx=ROOM_W * 0.5,
+        cy=ROOM_H * 0.5,
+        half_x=ROOM_W * 0.5,
+        half_y=ROOM_H * 0.5,
+        z=0.12,
+        scale=1.15,
+    )
 
     scene.ngeom = idx
 
@@ -394,6 +476,18 @@ def _draw_corner_perception_map(
         mat=arrow_mat,
         rgba=[1.0, 0.85, 0.1, 0.95],
     )
+
+    # Same world axes as the apartment: panel +u = east, +v = north.
+    idx = _draw_cardinal_directions(
+        scene,
+        idx,
+        cx=cx,
+        cy=cy,
+        half_x=panel_size_x * 0.5,
+        half_y=panel_size_y * 0.5,
+        z=map_z + 0.04,
+        scale=0.45,
+    )
     return idx
 
 
@@ -478,6 +572,15 @@ def log_step_debug(
     print("\n".join(lines), flush=True)
 
 
+# Battery fraction below which the demo forces a return-to-dock regardless of
+# what the policy wants. Mirrors the env's auto_dock_below semantics, but is
+# applied here so the viewer visibly transitions through the charging phase.
+LOW_BATTERY_THRESHOLD = 0.20
+# Battery fraction at which we stop charging and resume cleaning. Below the
+# policy would immediately want to dock again; above wastes demo time.
+CHARGE_RESUME_TARGET = 0.80
+
+
 def run_episode(
     *,
     environment,
@@ -500,6 +603,13 @@ def run_episode(
     escape_count = 0
     metrics: dict = {}
 
+    # Low-battery demo state machine: cleaning -> returning -> charging -> cleaning.
+    phase = "cleaning"
+    last_phase = ""
+    prev_on_dock = False
+    dock_events = 0
+    charge_events = 0
+
     print(
         f"\n===== 第 {episode} 回合开始 "
         f"(本局灰尘 {vacuum_env.episode_dirt_count} 个) =====",
@@ -511,11 +621,47 @@ def run_episode(
             break
         action, _ = model.predict(observation, deterministic=True)
         action_id = int(action[0])
+
+        # ---- Low-battery / charging state machine -------------------------
+        # We peek at the current battery + dock state (from the *previous*
+        # step's info, which reflects the state before this action) and may
+        # override the policy action so the demo visibly enters the docking
+        # phase. The env already does the same override when auto_dock_below
+        # is set, but running it here also lets us track and surface the
+        # phase in the overlay + episode summary.
+        if metrics:
+            cur_battery = float(metrics.get("battery", 1.0))
+            on_dock_now = bool(metrics.get("on_dock", False))
+            if on_dock_now and cur_battery < CHARGE_RESUME_TARGET:
+                # Sit on the dock and recharge up to the target.
+                if phase != "charging":
+                    phase = "charging"
+                action_id = int(VacuumAction.SLEEP)
+                action = np.array([action_id])
+            elif cur_battery < LOW_BATTERY_THRESHOLD and not on_dock_now:
+                # Battery below threshold and still roaming: head home.
+                if phase != "returning":
+                    phase = "returning"
+                action_id = int(VacuumAction.RETURN_TO_CHARGE)
+                action = np.array([action_id])
+            else:
+                # Battery healthy (or just topped up off the dock): let the
+                # policy drive. Count one charge cycle when we leave the dock.
+                if phase == "charging":
+                    charge_events += 1
+                phase = "cleaning"
+
         observation, _, done, info = environment.step(action)
         metrics = info[0]
         executed_id = int(metrics.get("action", action_id))
         action_counts[ACTION_NAMES[executed_id]] += 1
         cleaned_total += int(metrics.get("cleaned", 0))
+
+        # Detect a docking event (transition onto the dock) for the summary.
+        cur_on_dock = bool(metrics.get("on_dock", False))
+        if cur_on_dock and not prev_on_dock:
+            dock_events += 1
+        prev_on_dock = cur_on_dock
 
         if metrics["collision"]:
             collision_count += 1
@@ -526,6 +672,14 @@ def run_episode(
             stuck_run += 1
         else:
             stuck_run = 0
+
+        if phase != last_phase:
+            print(
+                f"[ep {episode} step {step}] phase: {last_phase or 'start'} -> {phase} "
+                f"battery={metrics['battery']:.0%} on_dock={metrics.get('on_dock', False)}",
+                flush=True,
+            )
+            last_phase = phase
 
         hint = vacuum_env.avoidance_hint()
 
@@ -553,9 +707,9 @@ def run_episode(
                 (
                     None,
                     None,
-                    f"Robot vacuum (ep {episode})",
+                    f"Robot vacuum (ep {episode})  |  Heading: ^N(red) >E(yellow) vS(blue) <W(green)",
                     (
-                        f"Battery {metrics['battery']:.0%} | "
+                        f"[{phase.upper()}] Battery {metrics['battery']:.0%} | "
                         f"Dirt left {metrics.get('remaining_dirt', '?')}/"
                         f"{metrics.get('episode_dirt_count', '?')} | "
                         f"Coverage {metrics['coverage']:.0%} | "
@@ -587,7 +741,7 @@ def run_episode(
         elif step % 50 == 0:
             rays = hint["rays_m"]
             print(
-                f"step={step} action={ACTION_NAMES[executed_id]} "
+                f"step={step} phase={phase} action={ACTION_NAMES[executed_id]} "
                 f"coverage={metrics['coverage']:.0%} battery={metrics['battery']:.0%} "
                 f"前={rays['前']:.2f}m 左={rays['左']:.2f}m 右={rays['右']:.2f}m "
                 f"Δ航向={metrics.get('yaw_delta_deg', 0):+.0f}°",
@@ -611,6 +765,9 @@ def run_episode(
         "stuck_events": stuck_count,
         "escape_assists": escape_count,
         "actions": dict(action_counts),
+        "final_phase": phase,
+        "dock_events": dock_events,
+        "charge_events": charge_events,
     }
     print(
         f"第 {episode} 回合结束："
@@ -621,10 +778,19 @@ def run_episode(
         f"success={summary['success']}, "
         f"collisions={summary['collisions']}, "
         f"stuck_events={summary['stuck_events']}, "
-        f"escape_assists={summary['escape_assists']}",
+        f"escape_assists={summary['escape_assists']}, "
+        f"dock_events={summary['dock_events']}, "
+        f"charge_events={summary['charge_events']}, "
+        f"final_phase={summary['final_phase']}",
         flush=True,
     )
     print("动作统计：", summary["actions"], flush=True)
+    if charge_events > 0:
+        print(
+            f"本局触发了 {charge_events} 次低电回充（电量<{LOW_BATTERY_THRESHOLD:.0%} → 上桩充电 → "
+            f"达到{CHARGE_RESUME_TARGET:.0%}后恢复清扫）。",
+            flush=True,
+        )
     if summary["success"]:
         print("本局灰尘已全部清完，即将重开新局。", flush=True)
     elif summary["coverage"] <= 0.10:
@@ -747,6 +913,12 @@ def main() -> None:
         return
 
     print("扫地策略评估中：关闭窗口结束；每局灰尘全部清完后自动重开新局。", flush=True)
+    print(
+        f"低电回充：电量低于{LOW_BATTERY_THRESHOLD:.0%}时自动转入「回充」阶段，"
+        f"上桩后转入「充电」阶段，充到{CHARGE_RESUME_TARGET:.0%}后恢复清扫。"
+        f"切换会在面板标题（[CLEANING]/[RETURNING]/[CHARGING]）和日志里实时显示。",
+        flush=True,
+    )
     if show_map:
         print("右下角小地图：开始时为空，随机器人雷达扫描逐步画出障碍物（棕）与已探测空地（淡绿），机器人走过为深绿，充电桩为蓝，已感知的灰尘为黄。", flush=True)
     if show_lidar:

@@ -19,6 +19,7 @@ from vacuum_model import (
     ROOM_HALF_SIZE,
     ROOM_H,
     ROOM_W,
+    TURN_AISLE_M,
     WALLS,
     make_vacuum_model,
 )
@@ -36,6 +37,15 @@ class VacuumAction(IntEnum):
 RAY_LABELS = ("前", "前左", "左", "后左", "后", "后右", "右", "前右")
 # Distance below which a direction counts as blocked for debug avoidance hints.
 OBSTACLE_CLEARANCE_M = 0.35
+# Dead-end heuristic: front blocked and both flanks too tight to turn.
+# This flags maneuverability risk only — dead ends often hold *more* dust.
+DEAD_END_FRONT_M = 0.50
+DEAD_END_SIDE_M = 0.40
+# Fraction of dirt piles spawned near walls/furniture (quiet corners).
+EDGE_DIRT_PROB = 0.70
+# 8 lidar + dock(2) + battery/coverage/dock/low_batt + vel/yaw_rate/sin/cos
+# + dirt(3) + bump + stuck + dirt_frac + visited(25) + passage(4) = 53.
+OBS_DIM = 53
 
 
 class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
@@ -53,6 +63,7 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         action_repeat: int = 8,
         clean_radius: float = 0.42,
         coverage_grid_size: int = 32,
+        auto_dock_below: float | None = None,
     ) -> None:
         self.model = make_vacuum_model()
         self.data = mujoco.MjData(self.model)
@@ -69,6 +80,14 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         self.action_repeat = action_repeat
         self.clean_radius = clean_radius
         self.coverage_grid_size = coverage_grid_size
+        # When set (e.g. 0.20), step() overrides the policy action with
+        # RETURN_TO_CHARGE whenever battery is below this fraction and the
+        # robot is not already on the dock. Used for docking demos/tests;
+        # leave None during RL training so the agent must learn to go home.
+        self.auto_dock_below = auto_dock_below
+        # When False, cleaning every dirt pile does NOT end the episode
+        # (useful for docking-only tests).
+        self.end_on_all_clean = True
         # Square cells sized so the larger room axis is split into N cells.
         # Room is a rectangle [0, ROOM_W] x [0, ROOM_H]; cell indexing maps
         # (x, y) -> (int(x / cell_size), int(y / cell_size)).
@@ -128,13 +147,14 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         # low-battery flag, body forward velocity, yaw rate, sin(yaw), cos(yaw) (6),
         # dirt sensor: visible flag + body-frame offset (3), bump sensor (1),
         # stuck flag (1), remaining-dirt fraction (1),
-        # 5x5 egocentric visited map (25) = 49 dims.
-        # The remaining-dirt fraction is what a real vacuum knows from its bin
-        # sensor/job state; without it the policy cannot know when to go dock.
-        # Dust positions are only sensed within dirt_sensor_range — beyond that
-        # the vacuum must explore to find them.
+        # 5x5 egocentric visited map (25),
+        # passage features: corridor width, forward clearance, narrow, dead-end (4)
+        # = 53 dims. Remaining-dirt fraction mimics a bin/job sensor; dust poses
+        # are only sensed within dirt_sensor_range — beyond that the vacuum
+        # must explore. Passage dims are lidar-derived heuristics for coffin
+        # corridors (see _passage_features).
         self.observation_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(49,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32
         )
 
     def reset(
@@ -200,7 +220,16 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         )
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
-        action = VacuumAction(int(action))
+        requested = VacuumAction(int(action))
+        # Eval/demo rule: below the battery threshold, force a return-to-dock.
+        if (
+            self.auto_dock_below is not None
+            and self.battery < self.auto_dock_below
+            and not self._is_on_dock()
+        ):
+            action = VacuumAction.RETURN_TO_CHARGE
+        else:
+            action = requested
         yaw_before = self._yaw()
         executed = self._execute_motion(action)
         self.elapsed_steps += 1
@@ -300,9 +329,9 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
             reward += 1.5 * (self.previous_dock_distance - dock_distance)
         self.previous_dock_distance = dock_distance
 
-        # Episode succeeds as soon as every dirt pile is cleaned, then evaluate
-        # / training resets into a fresh room with a new 4–6 dirt layout.
-        success = all_clean
+        # Episode succeeds as soon as every dirt pile is cleaned (unless the
+        # caller disabled end_on_all_clean for a docking-only test).
+        success = bool(all_clean and self.end_on_all_clean)
         invalid_state = not np.all(np.isfinite(self.data.qpos))
         battery_empty = self.battery <= 0.0 and not on_dock
         terminated = invalid_state or battery_empty or success
@@ -487,17 +516,18 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         stuck = 1.0 if self.steps_without_move >= 3 else 0.0
         visited_patch = self._visited_egocentric_patch(yaw)
 
-        # Short-range dirt sensor: body-frame direction to the nearest dust,
-        # but only when it is within sensor range. Otherwise zeros.
-        dirt_offset = self._nearest_dirt_offset()
-        dirt_distance = float(np.linalg.norm(dirt_offset))
-        dirt_visible = bool(self.active_dirt[: self.episode_dirt_count].any()) and (
-            dirt_distance <= self.dirt_sensor_range
-        )
+        # Short-range dirt sensor: body-frame direction to the nearest dust
+        # that is within range AND has clear line of sight (walls/furniture
+        # occlude, same as lidar). Otherwise zeros.
+        visible_offsets = self._visible_dirt_offsets()
+        dirt_visible = len(visible_offsets) > 0
         if dirt_visible:
+            dirt_offset = visible_offsets[np.argmin(np.linalg.norm(visible_offsets, axis=1))]
             dirt_body = to_body(dirt_offset) / self.dirt_sensor_range
         else:
             dirt_body = np.zeros(2)
+
+        passage = self._passage_features(yaw)
 
         return np.clip(
             np.array(
@@ -518,11 +548,55 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                     stuck,
                     float(self.active_dirt[: self.episode_dirt_count].mean()),
                     *visited_patch,
+                    *passage,
                 ],
                 dtype=np.float32,
             ),
             -1.0,
             1.0,
+        )
+
+    def _clearance(self, world_angle: float) -> float:
+        """Free distance beyond the chassis along ``world_angle`` (meters)."""
+        return max(0.0, self._ray_distance(world_angle) - self.robot_radius)
+
+    def _passage_features(self, yaw: float) -> np.ndarray:
+        """Lidar-derived corridor / dead-end cues (4 dims, all in [0, 1]).
+
+        Uses body-frame left (-90°), forward (0°), right (+90°) clearances —
+        angle-based, not RAY_LABELS order — so the features stay correct even
+        if label wiring drifts.
+
+        Semantics: these are *maneuvering* cues (narrow / may need reverse),
+        NOT "no dirt here". Real rooms often accumulate more dust in quiet
+        corners and dead-end pockets; the policy should still enter to clean,
+        then back out. Dirt sampling is edge-biased to match that.
+
+        Returns
+        -------
+        corridor_width_norm : left+right clearance / ROOM_HALF_SIZE
+        forward_clearance_norm : forward clearance / ROOM_HALF_SIZE
+        is_narrow : 1 if left+right < TURN_AISLE_M (cannot turn around)
+        is_dead_end : 1 if front and both sides are tight (coffin pocket)
+        """
+        left = self._clearance(yaw - math.pi / 2)
+        front = self._clearance(yaw)
+        right = self._clearance(yaw + math.pi / 2)
+        width = left + right
+        return np.array(
+            [
+                width / ROOM_HALF_SIZE,
+                front / ROOM_HALF_SIZE,
+                1.0 if width < TURN_AISLE_M else 0.0,
+                1.0
+                if (
+                    front < DEAD_END_FRONT_M
+                    and left < DEAD_END_SIDE_M
+                    and right < DEAD_END_SIDE_M
+                )
+                else 0.0,
+            ],
+            dtype=np.float32,
         )
 
     def _world_to_cell(self, x: float, y: float) -> tuple[int, int]:
@@ -598,13 +672,68 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                     self.known_obstacle_cells.discard((gx, gy))
 
     def _update_known_dirt(self) -> None:
-        """Remember dirt piles once they have entered the sensor range."""
+        """Remember dirt piles once they are in range *and* have line of sight.
+
+        Walls and furniture occlude the dirt sensor the same way they occlude
+        lidar — dust behind a wall is invisible even if it is within 1.6 m.
+        """
         for i in range(self.episode_dirt_count):
             if not self.active_dirt[i] or self.dirt_known[i]:
                 continue
-            offset = self.dirt_positions[i] - self.data.qpos[0:2]
-            if float(np.linalg.norm(offset)) <= self.dirt_sensor_range:
+            if self._dirt_in_sensor_range(self.dirt_positions[i]):
                 self.dirt_known[i] = True
+
+    def _dirt_in_sensor_range(self, dirt_xy: np.ndarray) -> bool:
+        """True if ``dirt_xy`` is within sensor range and not occluded."""
+        offset = dirt_xy - self.data.qpos[0:2]
+        dist = float(np.linalg.norm(offset))
+        if dist > self.dirt_sensor_range:
+            return False
+        if dist < 1e-6:
+            return True
+        return self._has_line_of_sight(self.data.qpos[0:2], dirt_xy)
+
+    def _has_line_of_sight(self, origin: np.ndarray, target: np.ndarray) -> bool:
+        """Return True if no wall/furniture blocks the segment origin→target."""
+        offset = np.asarray(target, dtype=np.float64) - np.asarray(origin, dtype=np.float64)
+        dist = float(np.linalg.norm(offset))
+        if dist < 1e-9:
+            return True
+        direction = offset / dist
+        # Any hit closer than the target occludes it (tiny epsilon for endpoints).
+        for x1, y1, x2, y2 in WALLS:
+            d = self._ray_segment_distance(origin, direction, x1, y1, x2, y2)
+            if d is not None and d < dist - 1e-4:
+                return False
+        for x, y, half_x, half_y, _name in FURNITURE_AABBS:
+            d = self._ray_aabb_distance(origin, direction, x, y, half_x, half_y)
+            if d is not None and d < dist - 1e-4:
+                return False
+        return True
+
+    def _visible_dirt_offsets(self) -> np.ndarray:
+        """Offsets to active dirt that is in range and has clear line of sight."""
+        offsets: list[np.ndarray] = []
+        for i in range(self.episode_dirt_count):
+            if not self.active_dirt[i]:
+                continue
+            if self._dirt_in_sensor_range(self.dirt_positions[i]):
+                offsets.append(self.dirt_positions[i] - self.data.qpos[0:2])
+        if not offsets:
+            return np.zeros((0, 2), dtype=np.float64)
+        return np.asarray(offsets, dtype=np.float64)
+
+    def _nearest_dirt_offset(self) -> np.ndarray:
+        visible = self._visible_dirt_offsets()
+        if len(visible) == 0:
+            return np.zeros(2, dtype=np.float64)
+        return visible[np.argmin(np.linalg.norm(visible, axis=1))]
+
+    def _nearest_dirt_distance(self) -> float:
+        visible = self._visible_dirt_offsets()
+        if len(visible) == 0:
+            return 0.0
+        return float(np.min(np.linalg.norm(visible, axis=1)))
 
     def _visited_egocentric_patch(self, yaw: float) -> np.ndarray:
         """Return a 5x5 grid of visited flags centered on the robot, body-aligned.
@@ -634,21 +763,6 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                 else:
                     patch[row * 5 + col] = 1.0  # out-of-bounds treated as "visited"
         return patch
-
-    def _nearest_dirt_offset(self) -> np.ndarray:
-        active_mask = self.active_dirt[: self.episode_dirt_count]
-        active_positions = self.dirt_positions[: self.episode_dirt_count][active_mask]
-        if len(active_positions) == 0:
-            return np.zeros(2, dtype=np.float64)
-        offsets = active_positions - self.data.qpos[0:2]
-        return offsets[np.argmin(np.linalg.norm(offsets, axis=1))]
-
-    def _nearest_dirt_distance(self) -> float:
-        active_mask = self.active_dirt[: self.episode_dirt_count]
-        active_positions = self.dirt_positions[: self.episode_dirt_count][active_mask]
-        if len(active_positions) == 0:
-            return 0.0
-        return float(np.min(np.linalg.norm(active_positions - self.data.qpos[0:2], axis=1)))
 
     def _ray_distance(self, angle: float) -> float:
         """Distance from the robot along ``angle`` to the nearest wall or furniture.
@@ -733,8 +847,30 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
         positive = [d for d in candidates if d >= 0.0]
         return float(min(positive)) if positive else float(max(ROOM_W, ROOM_H))
 
+    def _point_clear_for_dirt(self, point: np.ndarray) -> bool:
+        """True if ``point`` is away from the dock and outside furniture AABBs."""
+        if np.linalg.norm(point - np.asarray(DOCK_POSITION)) < 0.55:
+            return False
+        return all(
+            abs(point[0] - x) > half_x + 0.25
+            or abs(point[1] - y) > half_y + 0.25
+            for x, y, half_x, half_y, _name in FURNITURE_AABBS
+        )
+
     def _sample_clear_point(self) -> np.ndarray:
-        """Pick a random in-room point clear of furniture and the dock."""
+        """Pick a dirt location; usually near walls/furniture (edge bias).
+
+        Dead-end / edge pockets are where dust accumulates in real homes, so
+        most piles spawn in a band along exterior walls or furniture flanks.
+        The rest stay uniform so open floor is not empty.
+        """
+        if float(self.np_random.random()) < EDGE_DIRT_PROB:
+            point = self._sample_edge_dirt_point()
+            if point is not None:
+                return point
+        return self._sample_uniform_dirt_point()
+
+    def _sample_uniform_dirt_point(self) -> np.ndarray:
         (x_lo, x_hi), (y_lo, y_hi) = ROOM_BOUNDS
         margin = 0.4
         while True:
@@ -742,14 +878,63 @@ class VacuumCleaningEnv(gym.Env[np.ndarray, int]):
                 [x_lo + margin, y_lo + margin],
                 [x_hi - margin, y_hi - margin],
             )
-            if np.linalg.norm(point - np.asarray(DOCK_POSITION)) < 0.55:
-                continue
-            if all(
-                abs(point[0] - x) > half_x + 0.30
-                or abs(point[1] - y) > half_y + 0.30
-                for x, y, half_x, half_y, _name in FURNITURE_AABBS
-            ):
+            if self._point_clear_for_dirt(point):
                 return point
+
+    def _sample_edge_dirt_point(self) -> np.ndarray | None:
+        """Sample in a near-wall or near-furniture band; None if unlucky."""
+        (x_lo, x_hi), (y_lo, y_hi) = ROOM_BOUNDS
+        band = 0.55  # how far from the obstacle edge dust still "belongs" there
+        inset = 0.30  # keep dust slightly off the physical surface
+        for _ in range(64):
+            if float(self.np_random.random()) < 0.55 or not FURNITURE_AABBS:
+                # Exterior-wall band (includes corners when both axes are near edge).
+                side = int(self.np_random.integers(0, 4))
+                if side == 0:  # west
+                    x = x_lo + inset + float(self.np_random.random()) * band
+                    y = float(self.np_random.uniform(y_lo + inset, y_hi - inset))
+                elif side == 1:  # east
+                    x = x_hi - inset - float(self.np_random.random()) * band
+                    y = float(self.np_random.uniform(y_lo + inset, y_hi - inset))
+                elif side == 2:  # south
+                    x = float(self.np_random.uniform(x_lo + inset, x_hi - inset))
+                    y = y_lo + inset + float(self.np_random.random()) * band
+                else:  # north
+                    x = float(self.np_random.uniform(x_lo + inset, x_hi - inset))
+                    y = y_hi - inset - float(self.np_random.random()) * band
+                point = np.array((x, y), dtype=np.float64)
+            else:
+                # Furniture flank: offset outward from a random AABB face.
+                cx, cy, hx, hy, _name = FURNITURE_AABBS[
+                    int(self.np_random.integers(0, len(FURNITURE_AABBS)))
+                ]
+                face = int(self.np_random.integers(0, 4))
+                depth = inset + float(self.np_random.random()) * band
+                if face == 0:  # west of piece
+                    point = np.array(
+                        (cx - hx - depth, cy + float(self.np_random.uniform(-hy, hy))),
+                        dtype=np.float64,
+                    )
+                elif face == 1:  # east
+                    point = np.array(
+                        (cx + hx + depth, cy + float(self.np_random.uniform(-hy, hy))),
+                        dtype=np.float64,
+                    )
+                elif face == 2:  # south
+                    point = np.array(
+                        (cx + float(self.np_random.uniform(-hx, hx)), cy - hy - depth),
+                        dtype=np.float64,
+                    )
+                else:  # north
+                    point = np.array(
+                        (cx + float(self.np_random.uniform(-hx, hx)), cy + hy + depth),
+                        dtype=np.float64,
+                    )
+            if not (x_lo + 0.2 <= point[0] <= x_hi - 0.2 and y_lo + 0.2 <= point[1] <= y_hi - 0.2):
+                continue
+            if self._point_clear_for_dirt(point):
+                return point
+        return None
 
     def _has_collision(self) -> bool:
         return bool(self.collision_contacts())
